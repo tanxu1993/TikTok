@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TikTok 数据工具箱</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 左侧导航栏 -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+            <path d="M14.5 3v11.2a3.3 3.3 0 1 1-2.3-3.15V8.4a6 6 0 1 0 5 5.9V8.8a6.9 6.9 0 0 0 3.8 1.15V7.2a4.3 4.3 0 0 1-3.8-4.2h-2.7Z" fill="currentColor"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">TikTok 工具箱</div>
+          <div class="brand-sub">公开数据采集 · 导出 · 下载</div>
+        </div>
+      </div>
+
+      <div class="nav-group-label">数据模块（8合1）</div>
+      <nav class="nav-list" id="nav-list">
+        <button class="nav-item active" data-module="trending">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2c.5 4.5 4.5 6.5 4.5 11a4.5 4.5 0 1 1-9 0c0-2.5 1.5-4.5 2.5-6 0 2 1.5 3 2 3 0-3-1-5 0-8Z"/></svg>
+          </span>
+          <span>热门趋势</span>
+        </button>
+        <button class="nav-item" data-module="video">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="15" height="16" rx="2"/><path d="m17 9 5-3v12l-5-3"/></svg>
+          </span>
+          <span>视频工具</span>
+        </button>
+        <button class="nav-item" data-module="user">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-7 8-7s8 3 8 7"/></svg>
+          </span>
+          <span>用户</span>
+        </button>
+        <button class="nav-item" data-module="comment">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          </span>
+          <span>评论</span>
+        </button>
+        <button class="nav-item" data-module="hashtag">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="9" x2="20" y2="9"/><line x1="4" y1="15" x2="20" y2="15"/><line x1="10" y1="3" x2="8" y2="21"/><line x1="16" y1="3" x2="14" y2="21"/></svg>
+          </span>
+          <span>话题标签</span>
+        </button>
+        <button class="nav-item" data-module="sound">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+          </span>
+          <span>音频 / 音乐</span>
+        </button>
+        <button class="nav-item" data-module="playlist">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="15" y2="6"/><line x1="3" y1="12" x2="15" y2="12"/><line x1="3" y1="18" x2="11" y2="18"/><polygon points="16 12 22 15.5 16 19 16 12"/></svg>
+          </span>
+          <span>播放合集</span>
+        </button>
+        <button class="nav-item" data-module="search">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          </span>
+          <span>搜索</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="nav-item" data-module="settings">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </span>
+          <span>系统设置</span>
+        </button>
+        <div class="version-hint" id="version-hint">版本 v1.0.0</div>
+      </div>
+    </aside>
+
+    <!-- 右侧主区域 -->
+    <div class="main-area">
+      <!-- 顶部状态栏 -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="status-pill" id="browser-badge" title="点击前往系统设置查看浏览器配置">
+            <span class="dot dot-gray"></span>
+            <span id="browser-badge-text">正在检测浏览器...</span>
+          </div>
+          <div class="status-pill" id="session-badge">
+            <span class="dot dot-gray"></span>
+            <span id="session-badge-text">会话未连接（查询时自动连接）</span>
+          </div>
+          <div class="status-pill" id="token-badge">
+            <span class="dot dot-gray"></span>
+            <span id="token-badge-text">未配置凭证</span>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button class="btn btn-outline btn-sm" id="btn-open-capture">一键获取凭证</button>
+          <button class="btn btn-ghost btn-sm" id="btn-shutdown" title="安全关闭本地后台服务并释放浏览器">安全退出</button>
+        </div>
+      </header>
+
+      <!-- 主工作区 -->
+      <main class="workspace" id="workspace">
+        <!-- 模块面板容器 -->
+        <section class="panel" id="module-panel"></section>
+
+        <!-- 错误/提示横幅 -->
+        <div class="error-banner hidden" id="error-banner">
+          <div class="error-banner-title">查询遇到问题</div>
+          <div class="error-banner-body" id="error-banner-body"></div>
+          <div class="error-banner-actions">
+            <button class="btn btn-outline btn-sm" id="err-btn-capture">一键获取凭证</button>
+            <button class="btn btn-outline btn-sm" id="err-btn-settings">检查代理与设置</button>
+            <button class="btn btn-ghost btn-sm" id="err-btn-close">关闭提示</button>
+          </div>
+        </div>
+
+        <!-- 结果展示区域 -->
+        <section class="results-section hidden" id="results-section">
+          <div class="results-toolbar">
+            <div class="results-meta">
+              <h2 id="results-title">查询结果</h2>
+              <span class="badge" id="results-count">0 条</span>
+              <span class="muted small" id="results-selected-info"></span>
+            </div>
+            <div class="results-actions">
+              <button class="btn btn-outline btn-sm" id="btn-select-all">全选</button>
+              <button class="btn btn-outline btn-sm" id="btn-invert-select">反选</button>
+              <button class="btn btn-primary btn-sm" id="btn-export-excel">导出 Excel (.xlsx)</button>
+              <button class="btn btn-outline btn-sm" id="btn-save-excel">保存 Excel 到文件夹</button>
+              <button class="btn btn-accent btn-sm" id="btn-download-videos">批量下载视频 (.mp4)</button>
+              <button class="btn btn-ghost btn-sm" id="btn-open-folder">打开保存目录</button>
+            </div>
+          </div>
+
+          <div class="partial-errors hidden" id="partial-errors"></div>
+          <div id="results-content"></div>
+        </section>
+
+        <!-- 系统设置页面 -->
+        <section class="panel hidden" id="settings-panel"></section>
+      </main>
+    </div>
+  </div>
+
+  <!-- 浮动下载进度面板 -->
+  <div class="task-dock hidden" id="task-dock">
+    <div class="task-dock-header">
+      <div class="task-dock-title" id="task-dock-title">批量下载进度</div>
+      <div class="task-dock-controls">
+        <button class="btn btn-ghost btn-xs" id="task-open-folder">打开文件夹</button>
+        <button class="btn btn-ghost btn-xs" id="task-close-dock">收起</button>
+      </div>
+    </div>
+    <div class="progress-track">
+      <div class="progress-fill" id="task-progress-fill" style="width: 0%"></div>
+    </div>
+    <div class="task-dock-stats">
+      <span id="task-current-item">准备中...</span>
+      <span id="task-counts">0 / 0</span>
+    </div>
+    <div class="task-logs" id="task-logs"></div>
+  </div>
+
+  <!-- 一键获取凭证向导弹窗 -->
+  <div class="modal-backdrop hidden" id="capture-modal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>一键获取 TikTok 凭证 (msToken)</h3>
+        <button class="btn-icon-close" id="capture-modal-close" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">
+          无需按 F12 手动复制 Cookie！点击下方「打开浏览器」后，软件会弹出一个可见的 TikTok 网页窗口。
+          请等待页面加载完成（如果出现滑块/图形验证码请手动完成），软件会自动提取并保存 <code>msToken</code>。
+        </p>
+        <div class="capture-status-box" id="capture-status-box">
+          <div class="capture-status-text" id="capture-status-text">尚未开始</div>
+          <div class="capture-token-preview" id="capture-token-preview"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" id="btn-capture-start">打开浏览器获取</button>
+        <button class="btn btn-accent hidden" id="btn-capture-finish">我已加载完成，立即提取</button>
+        <button class="btn btn-ghost" id="btn-capture-cancel">取消 / 关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast 提示 -->
+  <div class="toast-container" id="toast-container"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

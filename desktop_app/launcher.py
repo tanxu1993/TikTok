@@ -27,6 +27,11 @@ def _setup_logging() -> logging.Logger:
         logging.FileHandler(str(log_file), encoding="utf-8"),
     ]
     if sys.stdout is not None and hasattr(sys.stdout, "write"):
+        if hasattr(sys.stdout, "reconfigure"):
+            try:
+                sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
         handlers.append(logging.StreamHandler(sys.stdout))
 
     logging.basicConfig(

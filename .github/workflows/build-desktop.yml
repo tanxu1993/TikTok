@@ -11,6 +11,10 @@ on:
 permissions:
   contents: write
 
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -54,13 +58,28 @@ jobs:
       - name: Smoke test Windows portable exe
         shell: python
         run: |
-          import subprocess, time, urllib.request, json
+          import json, os, pathlib, subprocess, sys, time, urllib.request
+
+          if hasattr(sys.stdout, "reconfigure"):
+              sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+          def dump_app_log():
+              appdata = os.environ.get("APPDATA", "")
+              log_path = pathlib.Path(appdata) / "TikTokToolkit" / "app.log"
+              if log_path.exists():
+                  print("=== app.log ===")
+                  print(log_path.read_text(encoding="utf-8", errors="replace")[-4000:])
+              else:
+                  print(f"app.log not found at {log_path}")
 
           exe = r"dist\TikTokToolkit\TikTokToolkit.exe"
           proc = subprocess.Popen([exe, "--no-browser", "--port", "18800"])
           try:
               base = "http://127.0.0.1:18800"
               for _ in range(120):
+                  if proc.poll() is not None:
+                      dump_app_log()
+                      raise RuntimeError(f"Portable exe exited early with code {proc.poll()}")
                   try:
                       with urllib.request.urlopen(f"{base}/api/health", timeout=1) as r:
                           if r.status == 200:
@@ -68,6 +87,7 @@ jobs:
                   except Exception:
                       time.sleep(0.25)
               else:
+                  dump_app_log()
                   raise RuntimeError(f"Portable exe did not start in time (poll={proc.poll()})")
 
               for path in ["/", "/api/health"]:
@@ -76,11 +96,11 @@ jobs:
                       print(f"GET {path} -> {r.status} ({len(body)} bytes)")
                       assert r.status == 200
                       if path == "/api/health":
-                          print("  ", json.loads(body.decode("utf-8")))
+                          print("  ", json.dumps(json.loads(body.decode("utf-8")), ensure_ascii=True))
 
               req = urllib.request.Request(f"{base}/api/shutdown", method="POST")
               with urllib.request.urlopen(req, timeout=5) as r:
-                  print("POST /api/shutdown ->", r.status, r.read().decode("utf-8"))
+                  print("POST /api/shutdown ->", r.status, json.dumps(json.loads(r.read().decode("utf-8")), ensure_ascii=True))
               code = proc.wait(timeout=15)
               print("Portable exe exit code:", code)
               assert code == 0
@@ -100,13 +120,28 @@ jobs:
       - name: Smoke test Windows single-file exe
         shell: python
         run: |
-          import subprocess, time, urllib.request, json
+          import json, os, pathlib, subprocess, sys, time, urllib.request
+
+          if hasattr(sys.stdout, "reconfigure"):
+              sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+          def dump_app_log():
+              appdata = os.environ.get("APPDATA", "")
+              log_path = pathlib.Path(appdata) / "TikTokToolkit" / "app.log"
+              if log_path.exists():
+                  print("=== app.log ===")
+                  print(log_path.read_text(encoding="utf-8", errors="replace")[-4000:])
+              else:
+                  print(f"app.log not found at {log_path}")
 
           exe = r"dist\TikTokToolkit-Windows.exe"
           proc = subprocess.Popen([exe, "--no-browser", "--port", "18801"])
           try:
               base = "http://127.0.0.1:18801"
               for _ in range(180):
+                  if proc.poll() is not None:
+                      dump_app_log()
+                      raise RuntimeError(f"Single-file exe exited early with code {proc.poll()}")
                   try:
                       with urllib.request.urlopen(f"{base}/api/health", timeout=1) as r:
                           if r.status == 200:
@@ -114,6 +149,7 @@ jobs:
                   except Exception:
                       time.sleep(0.25)
               else:
+                  dump_app_log()
                   raise RuntimeError(f"Single-file exe did not start in time (poll={proc.poll()})")
 
               for path in ["/", "/api/health"]:
@@ -122,11 +158,11 @@ jobs:
                       print(f"GET {path} -> {r.status} ({len(body)} bytes)")
                       assert r.status == 200
                       if path == "/api/health":
-                          print("  ", json.loads(body.decode("utf-8")))
+                          print("  ", json.dumps(json.loads(body.decode("utf-8")), ensure_ascii=True))
 
               req = urllib.request.Request(f"{base}/api/shutdown", method="POST")
               with urllib.request.urlopen(req, timeout=5) as r:
-                  print("POST /api/shutdown ->", r.status, r.read().decode("utf-8"))
+                  print("POST /api/shutdown ->", r.status, json.dumps(json.loads(r.read().decode("utf-8")), ensure_ascii=True))
               code = proc.wait(timeout=15)
               print("Single-file exe exit code:", code)
               assert code == 0
@@ -171,13 +207,27 @@ jobs:
       - name: Smoke test macOS app
         shell: python
         run: |
-          import subprocess, time, urllib.request, json
+          import json, pathlib, subprocess, sys, time, urllib.request
+
+          if hasattr(sys.stdout, "reconfigure"):
+              sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+          def dump_app_log():
+              log_path = pathlib.Path.home() / "Library" / "Application Support" / "TikTokToolkit" / "app.log"
+              if log_path.exists():
+                  print("=== app.log ===")
+                  print(log_path.read_text(encoding="utf-8", errors="replace")[-4000:])
+              else:
+                  print(f"app.log not found at {log_path}")
 
           exe = "dist/TikTokToolkit.app/Contents/MacOS/TikTokToolkit"
           proc = subprocess.Popen([exe, "--no-browser", "--port", "18800"])
           try:
               base = "http://127.0.0.1:18800"
               for _ in range(120):
+                  if proc.poll() is not None:
+                      dump_app_log()
+                      raise RuntimeError(f"macOS app exited early with code {proc.poll()}")
                   try:
                       with urllib.request.urlopen(f"{base}/api/health", timeout=1) as r:
                           if r.status == 200:
@@ -185,6 +235,7 @@ jobs:
                   except Exception:
                       time.sleep(0.25)
               else:
+                  dump_app_log()
                   raise RuntimeError(f"macOS app did not start in time (poll={proc.poll()})")
 
               for path in ["/", "/api/health"]:
@@ -193,11 +244,11 @@ jobs:
                       print(f"GET {path} -> {r.status} ({len(body)} bytes)")
                       assert r.status == 200
                       if path == "/api/health":
-                          print("  ", json.loads(body.decode("utf-8")))
+                          print("  ", json.dumps(json.loads(body.decode("utf-8")), ensure_ascii=True))
 
               req = urllib.request.Request(f"{base}/api/shutdown", method="POST")
               with urllib.request.urlopen(req, timeout=5) as r:
-                  print("POST /api/shutdown ->", r.status, r.read().decode("utf-8"))
+                  print("POST /api/shutdown ->", r.status, json.dumps(json.loads(r.read().decode("utf-8")), ensure_ascii=True))
               code = proc.wait(timeout=15)
               print("macOS app exit code:", code)
               assert code == 0

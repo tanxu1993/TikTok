@@ -88,6 +88,7 @@ def create_app(
             "version": __version__,
             "connected": status["connected"],
             "has_ms_token": status["has_ms_token"],
+            "has_storage_state": status["has_storage_state"],
             "proxy_enabled": status["proxy_enabled"],
             "browser": status["browser"],
         }
@@ -126,6 +127,11 @@ def create_app(
     @app.post("/api/session/disconnect")
     async def session_disconnect():
         await svc.disconnect()
+        return {"ok": True, "status": svc.get_status()}
+
+    @app.post("/api/session/clear-cookies")
+    async def session_clear_cookies():
+        await svc.clear_storage_state()
         return {"ok": True, "status": svc.get_status()}
 
     @app.post("/api/token/capture/start")

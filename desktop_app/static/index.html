@@ -181,8 +181,9 @@
       </div>
       <div class="modal-body">
         <p class="modal-desc">
-          无需按 F12 手动复制 Cookie！点击下方「打开浏览器」后，软件会弹出一个可见的 TikTok 网页窗口。
-          请等待页面加载完成（如果出现滑块/图形验证码请手动完成），软件会自动提取并保存 <code>msToken</code>。
+          无需按 F12 手动复制 Cookie！点击下方「打开浏览器获取」后，软件会弹出一个可见的 TikTok 窗口。
+          请等待页面加载完成（如有滑块验证码可手动完成，使用「搜索」模块时建议先在页面里搜一次词或登录账号）。
+          软件会自动保存 <code>msToken</code> 和完整 Cookie/登录态，完成后点击「保存凭证并关闭」即可。
         </p>
         <div class="capture-status-box" id="capture-status-box">
           <div class="capture-status-text" id="capture-status-text">尚未开始</div>
@@ -191,7 +192,7 @@
       </div>
       <div class="modal-footer">
         <button class="btn btn-primary" id="btn-capture-start">打开浏览器获取</button>
-        <button class="btn btn-accent hidden" id="btn-capture-finish">我已加载完成，立即提取</button>
+        <button class="btn btn-accent hidden" id="btn-capture-finish">保存凭证并关闭</button>
         <button class="btn btn-ghost" id="btn-capture-cancel">取消 / 关闭</button>
       </div>
     </div>

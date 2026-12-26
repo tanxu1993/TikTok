@@ -28,6 +28,11 @@ def get_app_data_dir() -> Path:
     return base
 
 
+def get_storage_state_path() -> Path:
+    """返回 Playwright 完整登录态与 Cookie 存储文件路径。"""
+    return get_app_data_dir() / "storage_state.json"
+
+
 def get_default_download_dir() -> Path:
     """返回默认下载目录（用户 Downloads/TikTokToolkit）。"""
     path = Path.home() / "Downloads" / APP_NAME
@@ -72,7 +77,7 @@ class AppSettings(BaseModel):
     proxy_password: str = ""
     browser: str = Field(default="chromium", pattern="^(chromium|firefox|webkit)$")
     browser_executable_path: str = ""
-    headless: bool = True
+    headless: bool = False
     sleep_after: int = Field(default=2, ge=0, le=30)
     download_dir: str = Field(default_factory=lambda: str(get_default_download_dir()))
 

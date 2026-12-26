@@ -1201,7 +1201,8 @@
           </div>
         </div>
         <div class="form-actions" style="margin-top:10px">
-          <button class="btn btn-accent btn-sm" id="btn-settings-capture">打开浏览器自动获取凭证</button>
+          <button class="btn btn-accent btn-sm" id="btn-settings-capture">打开浏览器获取完整凭证</button>
+          <button class="btn btn-outline btn-sm" id="btn-clear-cookies">清除本地缓存凭证</button>
         </div>
       </div>
 
@@ -1242,7 +1243,7 @@
         <div style="margin-top:12px">
           <label class="switch-row">
             <input type="checkbox" id="set-headless" ${settings.headless ? "checked" : ""} />
-            <span>后台无头模式运行浏览器（遇到验证码时可关闭此选项以显示浏览器窗口）</span>
+            <span>后台无头模式运行浏览器（建议保持关闭：关闭无头模式可大幅减少 TikTok 403/空响应拦截）</span>
           </label>
         </div>
       </div>
@@ -1257,6 +1258,17 @@
     $("#btn-save-settings").addEventListener("click", saveSettingsFromForm);
     $("#btn-settings-open-dir").addEventListener("click", () => openFolder($("#set-download-dir").value));
     $("#btn-settings-capture").addEventListener("click", openCaptureModal);
+    $("#btn-clear-cookies").addEventListener("click", async () => {
+      if (!confirm("确定要清除本地保存的 msToken 和完整 Cookie/登录态吗？")) return;
+      try {
+        await apiRequest("/api/session/clear-cookies", { method: "POST" });
+        showToast("已清除本地缓存凭证", "success");
+        refreshHealth();
+        renderSettingsPanel();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
     $("#btn-install-chromium").addEventListener("click", startInstallChromium);
     $("#btn-test-session").addEventListener("click", async () => {
       const btn = $("#btn-test-session");

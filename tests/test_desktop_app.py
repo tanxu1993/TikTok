@@ -3,15 +3,14 @@ from __future__ import annotations
 import asyncio
 import io
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from openpyxl import load_workbook
 
 from desktop_app.browser_utils import detect_available_browsers
-from desktop_app.config import AppSettings, ConfigStore
+from desktop_app.config import AppSettings, ConfigStore, get_storage_state_path
 from desktop_app.exporter import export_result_to_excel
 from desktop_app.server import create_app
 from desktop_app.service import (
@@ -84,15 +83,18 @@ def test_parse_video_input():
     assert url == "https://vm.tiktok.com/ZM123456/"
 
 
-# -------------------- 2. 配置与代理格式转换 --------------------
+# -------------------- 2. 配置、storage_state 与代理格式转换 --------------------
 
 
 def test_config_store_and_proxy_formats(tmp_path: Path):
     cfg_path = tmp_path / "settings.json"
     store = ConfigStore(settings_path=cfg_path)
+    assert store.settings.headless is False
     assert store.to_playwright_proxy() is None
     assert store.to_requests_proxy() is None
     assert store.to_httpx_proxy() is None
+    with patch("desktop_app.config.get_app_data_dir", return_value=tmp_path):
+        assert get_storage_state_path() == tmp_path / "storage_state.json"
 
     saved = store.save(
         AppSettings(
@@ -121,13 +123,24 @@ def test_config_store_and_proxy_formats(tmp_path: Path):
     assert reloaded.to_httpx_proxy() == "http://alice:secret@127.0.0.1:7890"
 
 
-def test_detect_available_browsers(tmp_path: Path):
-    fake_bin = tmp_path / "my-chrome"
-    fake_bin.write_text("#!/bin/sh\n")
-    info = detect_available_browsers(str(fake_bin))
+def test_detect_available_browsers_priority(tmp_path: Path):
+    fake_custom = tmp_path / "my-chrome"
+    fake_custom.write_text("#!/bin/sh\n")
+    info = detect_available_browsers(str(fake_custom))
     assert info["ready"] is True
-    assert info["recommended_path"] == str(fake_bin)
+    assert info["recommended_path"] == str(fake_custom)
     assert info["recommended_source"] == "custom"
+
+    fake_pw = tmp_path / "pw-chromium"
+    fake_pw.write_text("#!/bin/sh\n")
+    fake_sys = tmp_path / "sys-chrome"
+    fake_sys.write_text("#!/bin/sh\n")
+    with patch("desktop_app.browser_utils._find_playwright_chromium_paths", return_value=[("PW", str(fake_pw))]), \
+         patch("desktop_app.browser_utils._candidate_system_browsers", return_value=[("SYS", str(fake_sys))]):
+        info2 = detect_available_browsers("")
+        assert info2["ready"] is True
+        assert info2["recommended_source"] == "playwright"
+        assert info2["recommended_path"] == str(fake_pw)
 
 
 # -------------------- 3. Excel 导出验证 --------------------
@@ -198,181 +211,169 @@ def _sample_video_dict(vid: str = "7106686413101468970") -> dict:
     }
 
 
-async def _async_gen(items):
-    for item in items:
-        yield item
-
-
-def _make_fake_api():
-    fake_api = MagicMock()
-    session = SimpleNamespace(headers={"user-agent": "UA"}, proxy=None, ms_token="tok", is_valid=True)
-    fake_api.sessions = [session]
-    fake_api.health_check = AsyncMock(return_value={"healthy_sessions": 1})
-    fake_api.close_sessions = AsyncMock()
-    fake_api._get_valid_session_index = AsyncMock(return_value=(0, session))
-    fake_api.get_session_cookies = AsyncMock(return_value={"msToken": "tok"})
-
-    # 1. Trending
-    fake_api.trending.videos = lambda count=20: _async_gen(
-        [SimpleNamespace(as_dict=_sample_video_dict("1001"))]
-    )
-
-    # 2. Video
-    def fake_video(id=None, url=None):
-        v = MagicMock()
-        v.id = id
-        v.url = url
-        v.info = AsyncMock(return_value=_sample_video_dict(id or "1002"))
-        v.comments = lambda count=30, cursor=0: _async_gen(
-            [
-                SimpleNamespace(
-                    as_dict={
-                        "cid": "c1",
-                        "text": "nice video!",
-                        "digg_count": 10,
-                        "reply_comment_total": 1,
-                        "create_time": 1700000100,
-                        "user": {"unique_id": "bob", "nickname": "Bob"},
-                    }
-                )
-            ]
-        )
-        return v
-
-    fake_api.video = fake_video
-
-    # 3. User
-    def fake_user(username=None):
-        u = MagicMock()
-        u.info = AsyncMock(
-            return_value={
-                "userInfo": {
-                    "user": {"id": "u1", "uniqueId": username, "nickname": "Alice", "secUid": "sec1", "verified": True},
-                    "stats": {"followerCount": 500, "followingCount": 10, "heartCount": 2000, "videoCount": 8},
-                }
-            }
-        )
-        u.videos = lambda count=20, cursor=0: _async_gen([SimpleNamespace(as_dict=_sample_video_dict("2001"))])
-        u.liked = lambda count=20, cursor=0: _async_gen([SimpleNamespace(as_dict=_sample_video_dict("2002"))])
-        u.playlists = lambda count=20, cursor=0: _async_gen(
-            [
-                SimpleNamespace(
-                    as_dict={
-                        "id": "7426714779919797038",
-                        "name": "Favorites",
-                        "videoCount": 3,
-                        "creator": {"uniqueId": username},
-                        "cover": "https://cdn.example.com/p.jpg",
-                    }
-                )
-            ]
-        )
-        return u
-
-    fake_api.user = fake_user
-
-    # 5. Hashtag
-    def fake_hashtag(name=None):
-        h = MagicMock()
-        h.info = AsyncMock(
-            return_value={
-                "challengeInfo": {
-                    "challenge": {"id": "h1", "title": name, "desc": "desc"},
-                    "stats": {"videoCount": 120, "viewCount": 99999},
-                }
-            }
-        )
-        h.videos = lambda count=20, cursor=0: _async_gen([SimpleNamespace(as_dict=_sample_video_dict("3001"))])
-        return h
-
-    fake_api.hashtag = fake_hashtag
-
-    # 6. Sound
-    def fake_sound(id=None):
-        s = MagicMock()
-        s.info = AsyncMock(
-            return_value={
-                "musicInfo": {
-                    "music": {"id": id, "title": "Hit Song", "duration": 30, "original": True},
-                    "author": {"uniqueId": "singer"},
-                    "stats": {"videoCount": 55},
-                }
-            }
-        )
-        s.videos = lambda count=20, cursor=0: _async_gen([SimpleNamespace(as_dict=_sample_video_dict("4001"))])
-        return s
-
-    fake_api.sound = fake_sound
-
-    # 7. Playlist
-    def fake_playlist(id=None):
-        p = MagicMock()
-        p.info = AsyncMock(
-            return_value={
-                "mixInfo": {
-                    "id": id,
-                    "name": "Best Hits",
-                    "videoCount": 5,
-                    "creator": {"uniqueId": "alice"},
-                }
-            }
-        )
-        p.videos = lambda count=20, cursor=0: _async_gen([SimpleNamespace(as_dict=_sample_video_dict("5001"))])
-        return p
-
-    fake_api.playlist = fake_playlist
-
-    # 8. Search
-    fake_api.search.users = lambda kw, count=20, cursor=0: _async_gen(
-        [SimpleNamespace(user_id="su1", username="found_user", sec_uid="sec_su1")]
-    )
-
-    # make_request used by related_videos, comment replies, search videos
-    async def fake_make_request(url, params=None, **kwargs):
-        if "related/item_list" in url:
-            return {"itemList": [_sample_video_dict("6001")], "hasMore": False}
-        if "comment/list/reply" in url:
-            assert params["item_id"] == "7106686413101468970"
-            return {
-                "comments": [
-                    {
-                        "cid": "r1",
-                        "text": "reply text",
-                        "digg_count": 2,
-                        "reply_comment_total": 0,
-                        "create_time": 1700000200,
-                        "user": {"unique_id": "carol", "nickname": "Carol"},
-                    }
-                ],
-                "has_more": False,
-                "cursor": 20,
-            }
-        if "search/item/full" in url:
-            return {"item_list": [_sample_video_dict("7001")], "has_more": False, "cursor": 10}
-        return {}
-
-    fake_api.make_request = AsyncMock(side_effect=fake_make_request)
-    return fake_api
-
-
 def test_all_8_modules_export_and_download(tmp_path: Path):
     async def run():
         store = ConfigStore(settings_path=tmp_path / "settings.json")
         store.update(download_dir=str(tmp_path / "downloads"))
-        svc = TikTokService(store)
-        fake_api = _make_fake_api()
-        svc._api = fake_api
-        svc._session_connected = True
+        state_file = tmp_path / "storage_state.json"
+        svc = TikTokService(store, storage_state_path=state_file)
+
+        async def fake_page_fetch(url: str, params: dict):
+            if "recommend/item_list" in url:
+                return {"itemList": [_sample_video_dict("1001")], "hasMore": False}
+            if "related/item_list" in url:
+                return {"itemList": [_sample_video_dict("6001")], "hasMore": False}
+            if "post/item_list" in url:
+                return {"itemList": [_sample_video_dict("2001")], "hasMore": False}
+            if "favorite/item_list" in url:
+                return {"itemList": [_sample_video_dict("2002")], "hasMore": False}
+            if "user/playlist" in url:
+                return {
+                    "playList": [
+                        {
+                            "id": "7426714779919797038",
+                            "name": "Favorites",
+                            "videoCount": 3,
+                            "creator": {"uniqueId": "alice"},
+                        }
+                    ],
+                    "hasMore": False,
+                }
+            if "comment/list/reply" in url:
+                assert params["item_id"] == "7106686413101468970"
+                return {
+                    "comments": [
+                        {
+                            "cid": "r1",
+                            "text": "reply text",
+                            "digg_count": 2,
+                            "reply_comment_total": 0,
+                            "create_time": 1700000200,
+                            "user": {"unique_id": "carol", "nickname": "Carol"},
+                        }
+                    ],
+                    "has_more": False,
+                    "cursor": 20,
+                }
+            if "comment/list/" in url:
+                return {
+                    "comments": [
+                        {
+                            "cid": "c1",
+                            "text": "nice video!",
+                            "digg_count": 10,
+                            "reply_comment_total": 1,
+                            "create_time": 1700000100,
+                            "user": {"unique_id": "bob", "nickname": "Bob"},
+                        }
+                    ],
+                    "has_more": False,
+                    "cursor": 20,
+                }
+            if "challenge/detail" in url:
+                return {
+                    "challengeInfo": {
+                        "challenge": {"id": "h1", "title": params.get("challengeName", "funny"), "desc": "desc"},
+                        "stats": {"videoCount": 120, "viewCount": 99999},
+                    }
+                }
+            if "challenge/item_list" in url:
+                return {"itemList": [_sample_video_dict("3001")], "hasMore": False}
+            if "music/detail" in url:
+                return {
+                    "musicInfo": {
+                        "music": {"id": params.get("musicId", "7016547803243022337"), "title": "Hit Song", "duration": 30, "original": True},
+                        "author": {"uniqueId": "singer"},
+                        "stats": {"videoCount": 55},
+                    }
+                }
+            if "music/item_list" in url:
+                return {"itemList": [_sample_video_dict("4001")], "hasMore": False}
+            if "mix/detail" in url:
+                return {
+                    "mixInfo": {
+                        "id": params.get("mixId"),
+                        "name": "Best Hits",
+                        "videoCount": 5,
+                        "creator": {"uniqueId": "alice"},
+                    }
+                }
+            if "mix/item_list" in url:
+                return {"itemList": [_sample_video_dict("5001")], "hasMore": False}
+            if "search/user/full" in url:
+                return {
+                    "user_list": [{"user_info": {"uid": "su1", "unique_id": "found_user", "sec_uid": "sec_su1"}}],
+                    "has_more": False,
+                }
+            if "search/item/full" in url:
+                return {"item_list": [_sample_video_dict("7001")], "has_more": False, "cursor": 10}
+            return {}
+
+        async def fake_goto_and_extract(page_url: str, api_url_substrings=None):
+            captured = {sub: [] for sub in (api_url_substrings or [])}
+            if "/video/" in page_url:
+                return (
+                    {
+                        "webapp.video-detail": {
+                            "statusCode": 0,
+                            "itemInfo": {"itemStruct": _sample_video_dict("7106686413101468970")},
+                        }
+                    },
+                    captured,
+                )
+            if "/@alice" in page_url:
+                if "/api/post/item_list/" in captured:
+                    captured["/api/post/item_list/"].append({"itemList": [_sample_video_dict("2001")], "hasMore": False})
+                if "/api/user/playlist/" in captured:
+                    captured["/api/user/playlist/"].append(
+                        {
+                            "playList": [
+                                {
+                                    "id": "7426714779919797038",
+                                    "name": "Favorites",
+                                    "videoCount": 3,
+                                    "creator": {"uniqueId": "alice"},
+                                }
+                            ],
+                            "hasMore": False,
+                        }
+                    )
+                return (
+                    {
+                        "webapp.user-detail": {
+                            "userInfo": {
+                                "user": {"id": "u1", "uniqueId": "alice", "nickname": "Alice", "secUid": "sec1", "verified": True},
+                                "stats": {"followerCount": 500, "followingCount": 10, "heartCount": 2000, "videoCount": 8},
+                            }
+                        }
+                    },
+                    captured,
+                )
+            if "/tag/" in page_url:
+                if "/api/challenge/item_list/" in captured:
+                    captured["/api/challenge/item_list/"].append({"itemList": [_sample_video_dict("3001")], "hasMore": False})
+                return (
+                    {
+                        "webapp.challenge-detail": {
+                            "challengeInfo": {
+                                "challenge": {"id": "h1", "title": "funny", "desc": "desc"},
+                                "stats": {"videoCount": 120, "viewCount": 99999},
+                            }
+                        }
+                    },
+                    captured,
+                )
+            return {}, captured
+
+        svc._page_fetch_json = AsyncMock(side_effect=fake_page_fetch)
+        svc._goto_and_extract = AsyncMock(side_effect=fake_goto_and_extract)
+        svc._get_download_auth = AsyncMock(return_value=({"msToken": "tok"}, {"user-agent": "UA"}))
 
         app = create_app(config_store=store, service=svc)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            # health & settings
             r = await client.get("/api/health")
             assert r.status_code == 200 and r.json()["ok"] is True
-
-            r = await client.get("/api/settings")
-            assert r.status_code == 200
 
             # 1. Trending
             r = await client.post("/api/modules/trending", json={"count": 5})
@@ -426,7 +427,7 @@ def test_all_8_modules_export_and_download(tmp_path: Path):
             r = await client.post("/api/modules/search", json={"keyword": "cats", "target": "videos", "count": 5})
             assert r.status_code == 200 and r.json()["rows"][0]["id"] == "7001"
 
-            # Excel export (stream + save to disk)
+            # Excel export
             r = await client.post("/api/export/excel", json={"result_id": trending_id, "save_to_disk": False})
             assert r.status_code == 200
             wb = load_workbook(io.BytesIO(r.content))
@@ -434,6 +435,11 @@ def test_all_8_modules_export_and_download(tmp_path: Path):
 
             r = await client.post("/api/export/excel", json={"result_id": trending_id, "save_to_disk": True})
             assert r.status_code == 200 and Path(r.json()["path"]).exists()
+
+            # clear cookies endpoint
+            state_file.write_text("{}")
+            r = await client.post("/api/session/clear-cookies")
+            assert r.status_code == 200 and not state_file.exists()
 
             # Batch MP4 download (mock httpx stream)
             class FakeStreamResponse:

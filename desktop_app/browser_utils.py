@@ -100,7 +100,7 @@ def _find_playwright_chromium_paths() -> list[tuple[str, str]]:
 
 
 def detect_available_browsers(custom_path: str = "") -> dict:
-    """检测可用的浏览器（自定义路径 > 系统 Chrome/Edge > Playwright 内置 Chromium）。"""
+    """检测可用的浏览器（自定义路径 > Playwright 内置 Chromium > 系统 Chrome/Edge）。"""
     found: list[dict] = []
     seen: set[str] = set()
 
@@ -109,15 +109,15 @@ def detect_available_browsers(custom_path: str = "") -> dict:
         found.append({"label": "自定义浏览器", "path": custom, "source": "custom"})
         seen.add(custom)
 
-    for label, path in _candidate_system_browsers():
-        if path not in seen and Path(path).is_file():
-            found.append({"label": label, "path": path, "source": "system"})
-            seen.add(path)
-
     pw_items = _find_playwright_chromium_paths()
     for label, path in pw_items:
         if path not in seen:
             found.append({"label": label, "path": path, "source": "playwright"})
+            seen.add(path)
+
+    for label, path in _candidate_system_browsers():
+        if path not in seen and Path(path).is_file():
+            found.append({"label": label, "path": path, "source": "system"})
             seen.add(path)
 
     playwright_installed = len(pw_items) > 0

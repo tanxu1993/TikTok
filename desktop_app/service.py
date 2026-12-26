@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import uuid
@@ -8,12 +9,11 @@ from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 import httpx
 from playwright.async_api import async_playwright
 
-from TikTokApi import TikTokApi
 from TikTokApi.exceptions import (
     CaptchaException,
     EmptyResponseException,
@@ -23,10 +23,10 @@ from TikTokApi.exceptions import (
     SoundRemovedException,
     TikTokException,
 )
-from TikTokApi.helpers import extract_video_id_from_url
+from TikTokApi.stealth import stealth_async
 
 from .browser_utils import detect_available_browsers, install_playwright_chromium
-from .config import ConfigStore
+from .config import ConfigStore, get_storage_state_path
 from .models import (
     normalize_comment_row,
     normalize_hashtag_info,
@@ -139,7 +139,6 @@ def parse_video_input(raw: str) -> tuple[Optional[str], Optional[str]]:
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     if "tiktok.com" not in host:
-        # 尝试从任意文本中提取长数字 ID
         match = re.search(r"(\d{15,})", text)
         if match:
             vid = match.group(1)
@@ -152,7 +151,6 @@ def parse_video_input(raw: str) -> tuple[Optional[str], Optional[str]]:
         clean_url = f"https://www.tiktok.com{parsed.path}"
         return vid, clean_url
 
-    # 短链接（如 vm.tiktok.com / vt.tiktok.com），交由运行时跳转解析
     if host.startswith(("vm.", "vt.")) or "/t/" in (parsed.path or ""):
         return None, url
 
@@ -165,17 +163,18 @@ def _safe_file_segment(text: str, max_len: int = 40) -> str:
 
 
 def format_tiktok_error(exc: Exception) -> str:
-    """将 TikTokApi 异常映射为对小白友好的中文提示。"""
+    """将 TikTok 异常映射为对小白友好的中文提示。"""
     if isinstance(exc, ValueError):
         return str(exc)
     if isinstance(exc, CaptchaException):
-        return "TikTok 触发了人机验证码。请点击右上角「一键获取凭证」在浏览器中完成验证，或在设置中关闭无头模式后重试。"
+        return "TikTok 触发了人机验证码。请点击右上角「一键获取凭证」，在弹出的浏览器窗口中完成验证并保存凭证后重试。"
     if isinstance(exc, EmptyResponseException):
+        code_hint = f"（HTTP {exc.error_code}）" if getattr(exc, "error_code", None) else ""
         return (
-            "TikTok 返回了空响应（可能触发风控拦截）。建议：\n"
-            "1. 在「设置」中开启代理并填写可用的 HTTP/SOCKS5 代理地址；\n"
-            "2. 点击右上角「一键获取凭证」更新 ms_token；\n"
-            "3. 尝试在设置中关闭「无头模式」，手动通过页面验证后重试。"
+            f"TikTok 返回了空响应{code_hint}（可能触发风控拦截）。建议：\n"
+            "1. 在「系统设置」中关闭「后台无头模式」，保存后重试（可大幅减少 403/空响应）；\n"
+            "2. 点击右上角「一键获取凭证」，在浏览器中完成验证（必要时可登录账号）并点击「保存凭证并关闭」；\n"
+            "3. 确认代理地址可用且延迟正常。"
         )
     if isinstance(exc, InvalidJSONException):
         return "TikTok 返回了非 JSON 内容（常见于网络被拦截或需要验证）。请检查代理设置并尝试重新获取凭证。"
@@ -184,7 +183,14 @@ def format_tiktok_error(exc: Exception) -> str:
     if isinstance(exc, NotFoundException):
         return "未找到对应内容，请检查输入的用户名、ID 或链接是否正确。"
     if isinstance(exc, InvalidResponseException):
-        return "TikTok 返回了异常或无法识别的数据结构（该内容可能为私密、已删除或需要登录）。"
+        msg = exc.message or "TikTok 返回了异常或无法识别的数据结构"
+        if "403" in msg or exc.error_code == 403:
+            return (
+                "TikTok 拒绝了本次请求（HTTP 403）。建议：\n"
+                "1. 在「系统设置」中关闭「后台无头模式」；\n"
+                "2. 点击右上角「一键获取凭证」刷新 Cookie/登录态后重试。"
+            )
+        return f"{msg}（该内容可能为私密、已删除、需要登录或被风控拦截）。"
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
         return "请求超时，请检查网络连接或代理配置后重试。"
     if isinstance(exc, TikTokException):
@@ -234,14 +240,20 @@ SOUND_INFO_LABELS = {
 
 
 class TikTokService:
-    """封装 TikTokApi 生命周期、8 大业务模块、凭证捕获、结果缓存与批量视频下载。"""
+    """封装 Playwright 浏览器会话、8 大业务模块（干净页内 fetch + SSR 兜底）、完整凭证存储与批量下载。"""
 
-    def __init__(self, config_store: ConfigStore):
+    def __init__(self, config_store: ConfigStore, storage_state_path: Optional[Path] = None):
         self.config_store = config_store
-        self._api: Optional[TikTokApi] = None
+        self._storage_state_path = storage_state_path or get_storage_state_path()
+
         self._session_lock = asyncio.Lock()
+        self._pw = None
+        self._browser = None
+        self._context = None
+        self._page = None
         self._session_connected = False
         self._last_error: str = ""
+        self._cached_explore_items: list[dict[str, Any]] = []
 
         # 最近查询结果缓存（FIFO，最多保留 50 条）
         self.results_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -249,11 +261,11 @@ class TikTokService:
         # 后台任务状态（下载视频 / 安装 Chromium）
         self.tasks: dict[str, dict[str, Any]] = {}
 
-        # 一键获取 ms_token 辅助浏览器状态
+        # 一键获取凭证辅助浏览器状态
         self._capture_lock = asyncio.Lock()
         self._capture_state: dict[str, Any] = {
             "active": False,
-            "status": "idle",  # idle | waiting | captured | cancelled | error
+            "status": "idle",  # idle | waiting | ready | captured | cancelled | error
             "message": "",
             "token_preview": "",
         }
@@ -264,80 +276,333 @@ class TikTokService:
 
     @property
     def is_connected(self) -> bool:
-        return self._session_connected and self._api is not None and len(self._api.sessions) > 0
+        if not self._session_connected or self._page is None:
+            return False
+        try:
+            _ = self._page.url
+            return not self._page.is_closed()
+        except Exception:
+            return False
 
     def get_status(self) -> dict[str, Any]:
         browser_info = detect_available_browsers(self.config_store.settings.browser_executable_path)
         return {
             "connected": self.is_connected,
-            "session_count": len(self._api.sessions) if self._api else 0,
+            "session_count": 1 if self.is_connected else 0,
             "has_ms_token": bool(self.config_store.settings.ms_token.strip()),
+            "has_storage_state": self._storage_state_path.exists(),
             "proxy_enabled": self.config_store.settings.proxy_enabled,
             "last_error": self._last_error,
             "browser": browser_info,
         }
 
+    # -------------------- 浏览器启动参数辅助 --------------------
+
+    def _resolve_browser_launch(self) -> tuple[str, Optional[str]]:
+        """返回 (browser_type, executable_path)。使用 Playwright 内置内核时 executable_path 为 None。"""
+        settings = self.config_store.settings
+        browser_type = settings.browser if settings.browser in ("chromium", "firefox", "webkit") else "chromium"
+        custom = settings.browser_executable_path.strip()
+        if custom and Path(custom).is_file():
+            return browser_type, custom
+        if browser_type == "chromium":
+            info = detect_available_browsers("")
+            if info["ready"] and info["recommended_source"] == "system":
+                return browser_type, info["recommended_path"]
+        return browser_type, None
+
+    async def _save_storage_state(self, context=None) -> None:
+        ctx = context or self._context
+        if ctx is None:
+            return
+        try:
+            self._storage_state_path.parent.mkdir(parents=True, exist_ok=True)
+            await ctx.storage_state(path=str(self._storage_state_path))
+        except Exception as exc:
+            logger.debug("保存 storage_state 失败: %s", exc)
+
+    async def clear_storage_state(self) -> None:
+        await self.disconnect()
+        if self._storage_state_path.exists():
+            try:
+                self._storage_state_path.unlink()
+            except OSError as exc:
+                logger.warning("删除 storage_state 失败: %s", exc)
+        self.config_store.update(ms_token="")
+
     # -------------------- 会话管理 --------------------
 
-    async def ensure_session(self) -> TikTokApi:
+    async def ensure_browser_session(self):
         async with self._session_lock:
-            if self._api is not None and self._api.sessions:
-                health = await self._api.health_check()
-                if health.get("healthy_sessions", 0) > 0:
-                    self._session_connected = True
-                    return self._api
-                await self._disconnect_unlocked()
+            if self.is_connected:
+                return self._page
+            await self._disconnect_unlocked()
 
             settings = self.config_store.settings
-            executable_path = settings.browser_executable_path.strip() or None
-            if not executable_path and settings.browser == "chromium":
-                browser_info = detect_available_browsers("")
-                if browser_info["ready"]:
-                    executable_path = browser_info["recommended_path"]
-
+            browser_type, executable_path = self._resolve_browser_launch()
             proxy = self.config_store.to_playwright_proxy()
-            proxies = [proxy] if proxy else None
-            ms_token = settings.ms_token.strip() or None
-            ms_tokens = [ms_token] if ms_token else None
 
-            api = TikTokApi()
             try:
-                await api.create_sessions(
-                    num_sessions=1,
-                    headless=settings.headless,
-                    ms_tokens=ms_tokens,
-                    proxies=proxies,
-                    sleep_after=settings.sleep_after,
-                    browser=settings.browser,
-                    executable_path=executable_path,
-                    timeout=45000,
-                    enable_session_recovery=True,
-                )
-                self._api = api
+                pw = await async_playwright().start()
+                launcher = getattr(pw, browser_type)
+                launch_kwargs: dict[str, Any] = {}
+                if executable_path:
+                    launch_kwargs["executable_path"] = executable_path
+                if proxy:
+                    launch_kwargs["proxy"] = proxy
+
+                if browser_type == "chromium" and settings.headless:
+                    launch_kwargs["headless"] = False
+                    launch_kwargs["args"] = ["--headless=new"]
+                else:
+                    launch_kwargs["headless"] = settings.headless
+
+                browser = await launcher.launch(**launch_kwargs)
+
+                context_kwargs: dict[str, Any] = {}
+                if self._storage_state_path.exists():
+                    try:
+                        context_kwargs["storage_state"] = str(self._storage_state_path)
+                    except Exception:
+                        pass
+
+                context = await browser.new_context(**context_kwargs)
+
+                # 若设置中有 msToken 且当前 Cookie 尚未包含，则补注入
+                ms_token = settings.ms_token.strip()
+                if ms_token:
+                    existing = await context.cookies("https://www.tiktok.com")
+                    if not any(c.get("name") == "msToken" and c.get("value") for c in existing):
+                        await context.add_cookies(
+                            [
+                                {
+                                    "name": "msToken",
+                                    "value": ms_token,
+                                    "domain": ".tiktok.com",
+                                    "path": "/",
+                                }
+                            ]
+                        )
+
+                page = await context.new_page()
+                page.set_default_navigation_timeout(45000)
+                await stealth_async(page)
+
+                captured_explore: list[dict[str, Any]] = []
+
+                async def _on_init_response(resp):
+                    if "/api/explore/item_list/" in resp.url:
+                        try:
+                            data = await resp.json()
+                            if isinstance(data, dict):
+                                captured_explore.extend(data.get("itemList") or [])
+                        except Exception:
+                            pass
+
+                page.on("response", _on_init_response)
+                try:
+                    await page.goto("https://www.tiktok.com/explore", wait_until="domcontentloaded", timeout=45000)
+                    try:
+                        await page.wait_for_load_state("networkidle", timeout=10000)
+                    except Exception:
+                        pass
+                    if settings.sleep_after > 0:
+                        await asyncio.sleep(min(settings.sleep_after, 5))
+                finally:
+                    try:
+                        page.remove_listener("response", _on_init_response)
+                    except Exception:
+                        pass
+
+                self._pw = pw
+                self._browser = browser
+                self._context = context
+                self._page = page
                 self._session_connected = True
+                self._cached_explore_items = captured_explore
                 self._last_error = ""
-                return api
+
+                # 顺手更新最新的 msToken 与 storage_state
+                cookies = await context.cookies("https://www.tiktok.com")
+                for c in cookies:
+                    if c.get("name") == "msToken" and c.get("value"):
+                        self.config_store.update(ms_token=str(c["value"]))
+                        break
+                await self._save_storage_state(context)
+                return page
             except Exception as exc:
                 self._last_error = format_tiktok_error(exc)
-                try:
-                    await api.close_sessions()
-                except Exception:
-                    pass
+                await self._disconnect_unlocked()
                 raise RuntimeError(self._last_error) from exc
+
+    async def ensure_session(self):
+        """兼容旧调用入口的会话连接方法。"""
+        return await self.ensure_browser_session()
 
     async def disconnect(self) -> None:
         async with self._session_lock:
             await self._disconnect_unlocked()
 
     async def _disconnect_unlocked(self) -> None:
-        api = self._api
-        self._api = None
         self._session_connected = False
-        if api is not None:
+        self._cached_explore_items = []
+        for obj, method in [
+            (self._page, "close"),
+            (self._context, "close"),
+            (self._browser, "close"),
+            (self._pw, "stop"),
+        ]:
+            if obj is not None:
+                try:
+                    await getattr(obj, method)()
+                except Exception as exc:
+                    logger.debug("释放浏览器资源警告: %s", exc)
+        self._page = None
+        self._context = None
+        self._browser = None
+        self._pw = None
+
+    # -------------------- 核心采集原语（干净页内 fetch + SSR 页面捕获） --------------------
+
+    async def _page_fetch_json(self, url: str, params: dict[str, Any]) -> dict[str, Any]:
+        """在 TikTok 页面内发起干净 GET fetch，由页面拦截器自动附加 X-Dynosaur 等最新签名。"""
+        page = await self.ensure_browser_session()
+        if "tiktok.com" not in (page.url or ""):
+            await page.goto("https://www.tiktok.com/explore", wait_until="domcontentloaded", timeout=45000)
+            await asyncio.sleep(1.5)
+
+        clean_params = {"aid": "1988"}
+        for k, v in params.items():
+            if v is not None:
+                clean_params[k] = v
+
+        full_url = f"{url}?{urlencode(clean_params, safe='=', quote_via=quote)}"
+        res = await page.evaluate(
+            """async (u) => {
+                try {
+                    const r = await fetch(u, { method: "GET", credentials: "include" });
+                    const t = await r.text();
+                    return { ok: true, status: r.status, text: t };
+                } catch (e) {
+                    return { ok: false, status: 0, error: String(e) };
+                }
+            }""",
+            full_url,
+        )
+
+        if not res.get("ok"):
+            raise InvalidResponseException(res, f"页内请求失败：{res.get('error', 'unknown')}")
+
+        status = int(res.get("status") or 0)
+        text = res.get("text") or ""
+
+        if not text.strip():
+            raise EmptyResponseException(
+                text,
+                f"TikTok 返回了空响应 (HTTP {status})",
+                error_code=status,
+            )
+
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise InvalidJSONException(
+                text[:200],
+                f"TikTok 返回了非 JSON 响应 (HTTP {status})",
+                error_code=status,
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise InvalidResponseException(data, "TikTok 返回了非对象格式 JSON", error_code=status)
+
+        return data
+
+    async def _goto_and_extract(
+        self,
+        page_url: str,
+        api_url_substrings: Optional[list[str]] = None,
+    ) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
+        """导航到目标 TikTok 页面，捕获页面自带的 /api/... JSON 响应并提取 SSR __DEFAULT_SCOPE__。"""
+        page = await self.ensure_browser_session()
+        captured: dict[str, list[dict[str, Any]]] = {
+            sub: [] for sub in (api_url_substrings or [])
+        }
+        pending_tasks: list[asyncio.Task] = []
+
+        async def _capture(resp):
+            for sub in api_url_substrings or []:
+                if sub in resp.url:
+                    try:
+                        data = await resp.json()
+                        if isinstance(data, dict):
+                            captured[sub].append(data)
+                    except Exception:
+                        pass
+
+        def _on_response(resp):
+            if api_url_substrings and any(sub in resp.url for sub in api_url_substrings):
+                pending_tasks.append(asyncio.create_task(_capture(resp)))
+
+        if api_url_substrings:
+            page.on("response", _on_response)
+
+        try:
+            await page.goto(page_url, wait_until="domcontentloaded", timeout=45000)
             try:
-                await api.close_sessions()
-            except Exception as exc:
-                logger.warning("关闭会话时出现警告: %s", exc)
+                await page.wait_for_load_state("networkidle", timeout=10000)
+            except Exception:
+                pass
+            await asyncio.sleep(2.0)
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+
+            # 部分页面（如 /@username 的 post/item_list）首次进入可能返回 200 空体，
+            # 自动 reload 一次往往即可拿到完整数据（同时避免重复 reload 没有监听 API 的页面）。
+            if api_url_substrings and not any(captured.get(sub) for sub in api_url_substrings):
+                pending_tasks.clear()
+                try:
+                    await page.mouse.wheel(0, 500)
+                except Exception:
+                    pass
+                await page.reload(wait_until="domcontentloaded", timeout=45000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=10000)
+                except Exception:
+                    pass
+                await asyncio.sleep(2.5)
+                if pending_tasks:
+                    await asyncio.gather(*pending_tasks, return_exceptions=True)
+
+            ssr_data = await page.evaluate(
+                """() => {
+                    const uni = document.getElementById("__UNIVERSAL_DATA_FOR_REHYDRATION__");
+                    if (uni && uni.textContent) {
+                        try {
+                            const j = JSON.parse(uni.textContent);
+                            return { type: "universal", data: j.__DEFAULT_SCOPE__ || {} };
+                        } catch (_) {}
+                    }
+                    const sigi = document.getElementById("SIGI_STATE");
+                    if (sigi && sigi.textContent) {
+                        try {
+                            const j = JSON.parse(sigi.textContent);
+                            return { type: "sigi", data: j };
+                        } catch (_) {}
+                    }
+                    return { type: "none", data: {} };
+                }"""
+            )
+            await self._save_storage_state()
+            scope = ssr_data.get("data") if isinstance(ssr_data, dict) else {}
+            if isinstance(scope, dict) and ssr_data.get("type") == "sigi":
+                scope = {"__sigi__": scope}
+            return scope or {}, captured
+        finally:
+            if api_url_substrings:
+                try:
+                    page.remove_listener("response", _on_response)
+                except Exception:
+                    pass
 
     # -------------------- 缓存管理 --------------------
 
@@ -369,7 +634,6 @@ class TikTokService:
         self.results_cache[result_id] = entry
         while len(self.results_cache) > MAX_CACHE_ITEMS:
             self.results_cache.popitem(last=False)
-        # 返回前端时去掉过大的 raw_items
         return {k: v for k, v in entry.items() if k != "raw_items"}
 
     def get_cached_result(self, result_id: str) -> dict[str, Any]:
@@ -380,38 +644,81 @@ class TikTokService:
 
     # -------------------- 辅助：短链接解析 --------------------
 
-    async def _resolve_video_id_and_url(self, api: TikTokApi, raw: str) -> tuple[str, str]:
+    async def _resolve_video_id_and_url(self, raw: str) -> tuple[str, str]:
         vid, url = parse_video_input(raw)
         if vid and url:
             return vid, url
         assert url is not None
-        _, session = await api._get_valid_session_index()
-        req_proxy = self.config_store.to_requests_proxy()
-        resolved_id = await asyncio.to_thread(
-            extract_video_id_from_url,
-            url,
-            headers=session.headers or {},
-            proxy=req_proxy,
-        )
-        return str(resolved_id), url
+        proxy = self.config_store.to_httpx_proxy()
+        async with httpx.AsyncClient(proxy=proxy, follow_redirects=True, timeout=15.0) as client:
+            resp = await client.get(url)
+            final_url = str(resp.url)
+        match = re.search(r"/(?:video|photo)/(\d+)", final_url)
+        if not match:
+            raise ValueError(f"无法从短链接解析视频 ID：{raw} -> {final_url}")
+        return match.group(1), final_url
 
     # -------------------- 8 大业务模块 --------------------
 
     async def get_trending_videos(self, count: int = 20) -> dict[str, Any]:
-        api = await self.ensure_session()
         rows: list[dict[str, Any]] = []
         raw_items: list[dict[str, Any]] = []
-        async for video in api.trending.videos(count=count):
-            data = getattr(video, "as_dict", {}) or {}
-            raw_items.append(data)
-            rows.append(normalize_video_row(data))
+        seen_ids: set[str] = set()
+        last_err: Optional[Exception] = None
+
+        def _append_items(items: list[dict[str, Any]]) -> int:
+            added = 0
+            for item in items:
+                item_id = str(item.get("id") or "")
+                if item_id and item_id in seen_ids:
+                    continue
+                if item_id:
+                    seen_ids.add(item_id)
+                raw_items.append(item)
+                rows.append(normalize_video_row(item))
+                added += 1
+                if len(rows) >= count:
+                    break
+            return added
+
+        # 主路径：干净页内 fetch 推荐流
+        for _ in range(max(1, (count + 9) // 10 + 3)):
             if len(rows) >= count:
                 break
+            try:
+                resp = await self._page_fetch_json(
+                    "https://www.tiktok.com/api/recommend/item_list/",
+                    {"from_page": "fyp", "count": min(max(count - len(rows), 5), 30)},
+                )
+                items = resp.get("itemList") or []
+                if not items or _append_items(items) == 0:
+                    break
+                if not resp.get("hasMore", False):
+                    break
+            except Exception as exc:
+                last_err = exc
+                break
+
+        # 兜底路径：直接从 /explore 页面捕获 /api/explore/item_list/
+        if not rows:
+            if self._cached_explore_items:
+                _append_items(self._cached_explore_items)
+            if len(rows) < count:
+                _, captured = await self._goto_and_extract(
+                    "https://www.tiktok.com/explore",
+                    ["/api/explore/item_list/"],
+                )
+                for resp in captured.get("/api/explore/item_list/", []):
+                    _append_items(resp.get("itemList") or [])
+                    if len(rows) >= count:
+                        break
+
+        if not rows and last_err is not None:
+            raise last_err
+
         return self._store_result("trending", "videos", "热门趋势视频", rows, raw_items)
 
     async def get_video_info(self, inputs: list[str]) -> dict[str, Any]:
-        api = await self.ensure_session()
-        req_proxy = self.config_store.to_requests_proxy()
         rows: list[dict[str, Any]] = []
         raw_items: list[dict[str, Any]] = []
         errors: list[str] = []
@@ -421,12 +728,20 @@ class TikTokService:
             if not item:
                 continue
             try:
-                vid, url = await self._resolve_video_id_and_url(api, item)
-                video = api.video(id=vid)
-                video.url = url
-                info_dict = await video.info(proxy=req_proxy)
-                raw_items.append(info_dict)
-                rows.append(normalize_video_row(info_dict))
+                vid, url = await self._resolve_video_id_and_url(item)
+                scope, _ = await self._goto_and_extract(url)
+                video_info = None
+                if "webapp.video-detail" in scope:
+                    vd = scope.get("webapp.video-detail") or {}
+                    if vd.get("statusCode", 0) == 0:
+                        video_info = (vd.get("itemInfo") or {}).get("itemStruct")
+                elif "__sigi__" in scope:
+                    video_info = (scope["__sigi__"].get("ItemModule") or {}).get(vid)
+
+                if not video_info:
+                    raise InvalidResponseException(scope, "未能在视频页面解析到视频详情数据")
+                raw_items.append(video_info)
+                rows.append(normalize_video_row(video_info))
             except Exception as exc:
                 errors.append(f"{item}：{format_tiktok_error(exc)}")
 
@@ -443,27 +758,14 @@ class TikTokService:
         )
 
     async def get_related_videos(self, video_input: str, count: int = 20) -> dict[str, Any]:
-        api = await self.ensure_session()
-        vid, _ = await self._resolve_video_id_and_url(api, video_input)
+        vid, url = await self._resolve_video_id_and_url(video_input)
         rows: list[dict[str, Any]] = []
         raw_items: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
-        max_rounds = 4
+        last_err: Optional[Exception] = None
 
-        for _ in range(max_rounds):
-            if len(rows) >= count:
-                break
-            params = {"itemID": vid, "count": min(max(count - len(rows), 10), 30)}
-            resp = await api.make_request(
-                url="https://www.tiktok.com/api/related/item_list/",
-                params=params,
-            )
-            if not resp:
-                break
-            items = resp.get("itemList") or []
-            if not items:
-                break
-            added_this_round = 0
+        def _append(items: list[dict[str, Any]]) -> int:
+            added = 0
             for item in items:
                 item_id = str(item.get("id") or "")
                 if item_id and item_id in seen_ids:
@@ -472,11 +774,29 @@ class TikTokService:
                     seen_ids.add(item_id)
                 raw_items.append(item)
                 rows.append(normalize_video_row(item))
-                added_this_round += 1
+                added += 1
                 if len(rows) >= count:
                     break
-            if added_this_round == 0 or not resp.get("hasMore", False):
-                break
+            return added
+
+        try:
+            resp = await self._page_fetch_json(
+                "https://www.tiktok.com/api/related/item_list/",
+                {"itemID": vid, "count": min(max(count, 10), 30)},
+            )
+            _append(resp.get("itemList") or [])
+        except Exception as exc:
+            last_err = exc
+
+        if not rows:
+            _, captured = await self._goto_and_extract(url, ["/api/related/item_list/"])
+            for resp in captured.get("/api/related/item_list/", []):
+                _append(resp.get("itemList") or [])
+                if len(rows) >= count:
+                    break
+
+        if not rows and last_err is not None:
+            raise last_err
 
         return self._store_result(
             "video",
@@ -487,6 +807,26 @@ class TikTokService:
             meta={"video_id": vid},
         )
 
+    async def _fetch_user_detail_ssr(
+        self,
+        username: str,
+        api_substrings: Optional[list[str]] = None,
+    ) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
+        scope, captured = await self._goto_and_extract(
+            f"https://www.tiktok.com/@{username}",
+            api_url_substrings=api_substrings,
+        )
+        detail = scope.get("webapp.user-detail")
+        if isinstance(detail, dict) and detail.get("userInfo"):
+            return detail, captured
+
+        # 兜底：页内 fetch user/detail
+        resp = await self._page_fetch_json(
+            "https://www.tiktok.com/api/user/detail/",
+            {"uniqueId": username, "secUid": ""},
+        )
+        return resp, captured
+
     async def user_action(
         self,
         raw_username: str,
@@ -494,12 +834,10 @@ class TikTokService:
         count: int = 20,
         cursor: int = 0,
     ) -> dict[str, Any]:
-        api = await self.ensure_session()
         username = normalize_username(raw_username)
-        user = api.user(username=username)
 
         if action == "info":
-            data = await user.info()
+            data, _ = await self._fetch_user_detail_ssr(username)
             info = normalize_user_row(data)
             return self._store_result(
                 "user",
@@ -513,14 +851,62 @@ class TikTokService:
             )
 
         if action == "videos":
+            detail, captured = await self._fetch_user_detail_ssr(
+                username, api_substrings=["/api/post/item_list/"]
+            )
+            user_info = normalize_user_row(detail)
+            sec_uid = user_info.get("sec_uid") or ""
+
             rows: list[dict[str, Any]] = []
             raw_items: list[dict[str, Any]] = []
-            async for video in user.videos(count=count, cursor=cursor):
-                data = getattr(video, "as_dict", {}) or {}
-                raw_items.append(data)
-                rows.append(normalize_video_row(data))
-                if len(rows) >= count:
+            seen_ids: set[str] = set()
+            next_cursor = cursor
+            has_more = True
+
+            def _add_videos(items: list[dict[str, Any]]) -> None:
+                for it in items:
+                    vid = str(it.get("id") or "")
+                    if vid and vid in seen_ids:
+                        continue
+                    if vid:
+                        seen_ids.add(vid)
+                    raw_items.append(it)
+                    rows.append(normalize_video_row(it))
+                    if len(rows) >= count:
+                        break
+
+            # 先读取页面自己请求捕获到的第一批数据（仅在 cursor=0 时直接使用）
+            if cursor == 0:
+                for resp in captured.get("/api/post/item_list/", []):
+                    _add_videos(resp.get("itemList") or [])
+                    has_more = bool(resp.get("hasMore", False))
+                    if resp.get("cursor") is not None:
+                        next_cursor = resp.get("cursor")
+                    if len(rows) >= count:
+                        break
+
+            # 若仍需更多数据或指定了 cursor，继续用干净页内 fetch 翻页
+            while len(rows) < count and has_more and sec_uid:
+                try:
+                    resp = await self._page_fetch_json(
+                        "https://www.tiktok.com/api/post/item_list/",
+                        {"secUid": sec_uid, "count": 30, "cursor": next_cursor},
+                    )
+                except Exception:
+                    if rows:
+                        break
+                    raise
+                items = resp.get("itemList") or []
+                if not items:
                     break
+                before = len(rows)
+                _add_videos(items)
+                has_more = bool(resp.get("hasMore", False))
+                new_cur = resp.get("cursor")
+                if new_cur is None or new_cur == next_cursor or len(rows) == before:
+                    break
+                next_cursor = new_cur
+
             return self._store_result(
                 "user",
                 "videos",
@@ -530,33 +916,59 @@ class TikTokService:
                 meta={"action": "videos", "username": username},
             )
 
-        if action == "liked":
-            rows = []
-            raw_items = []
-            async for video in user.liked(count=count, cursor=cursor):
-                data = getattr(video, "as_dict", {}) or {}
-                raw_items.append(data)
-                rows.append(normalize_video_row(data))
-                if len(rows) >= count:
-                    break
-            return self._store_result(
-                "user",
-                "videos",
-                f"用户点赞视频_@{username}",
-                rows,
-                raw_items,
-                meta={"action": "liked", "username": username},
-            )
-
         if action == "playlists":
+            detail, captured = await self._fetch_user_detail_ssr(
+                username, api_substrings=["/api/user/playlist/"]
+            )
+            sec_uid = normalize_user_row(detail).get("sec_uid") or ""
             rows = []
             raw_items = []
-            async for playlist in user.playlists(count=count, cursor=cursor):
-                data = getattr(playlist, "as_dict", {}) or {}
-                raw_items.append(data)
-                rows.append(normalize_playlist_row(data))
-                if len(rows) >= count:
+            seen_ids: set[str] = set()
+            next_cursor = cursor
+            has_more = True
+
+            def _add_playlists(items: list[dict[str, Any]]) -> None:
+                for it in items:
+                    pid = str(it.get("id") or it.get("mixId") or "")
+                    if pid and pid in seen_ids:
+                        continue
+                    if pid:
+                        seen_ids.add(pid)
+                    raw_items.append(it)
+                    rows.append(normalize_playlist_row(it))
+                    if len(rows) >= count:
+                        break
+
+            if cursor == 0:
+                for resp in captured.get("/api/user/playlist/", []):
+                    _add_playlists(resp.get("playList") or [])
+                    has_more = bool(resp.get("hasMore", False))
+                    if resp.get("cursor") is not None:
+                        next_cursor = resp.get("cursor")
+                    if len(rows) >= count:
+                        break
+
+            while len(rows) < count and has_more and sec_uid:
+                try:
+                    resp = await self._page_fetch_json(
+                        "https://www.tiktok.com/api/user/playlist/",
+                        {"secUid": sec_uid, "count": min(count, 30), "cursor": next_cursor},
+                    )
+                except Exception:
+                    if rows:
+                        break
+                    raise
+                items = resp.get("playList") or []
+                if not items:
                     break
+                before = len(rows)
+                _add_playlists(items)
+                has_more = bool(resp.get("hasMore", False))
+                new_cur = resp.get("cursor")
+                if new_cur is None or new_cur == next_cursor or len(rows) == before:
+                    break
+                next_cursor = new_cur
+
             return self._store_result(
                 "user",
                 "playlists",
@@ -566,22 +978,74 @@ class TikTokService:
                 meta={"action": "playlists", "username": username},
             )
 
+        if action == "liked":
+            detail, _ = await self._fetch_user_detail_ssr(username)
+            sec_uid = normalize_user_row(detail).get("sec_uid") or ""
+            if not sec_uid:
+                raise InvalidResponseException(detail, "未能获取用户 secUid")
+
+            rows = []
+            raw_items = []
+            next_cursor = cursor
+            while len(rows) < count:
+                resp = await self._page_fetch_json(
+                    "https://www.tiktok.com/api/favorite/item_list/",
+                    {"secUid": sec_uid, "count": 30, "cursor": next_cursor},
+                )
+                items = resp.get("itemList") or []
+                if not items:
+                    break
+                for it in items:
+                    raw_items.append(it)
+                    rows.append(normalize_video_row(it))
+                    if len(rows) >= count:
+                        break
+                if not resp.get("hasMore", False):
+                    break
+                new_cur = resp.get("cursor")
+                if new_cur is None or new_cur == next_cursor:
+                    break
+                next_cursor = new_cur
+
+            return self._store_result(
+                "user",
+                "videos",
+                f"用户点赞视频_@{username}",
+                rows,
+                raw_items,
+                meta={"action": "liked", "username": username},
+            )
+
         raise ValueError(f"不支持的用户操作类型：{action}")
 
     async def get_video_comments(
         self, video_input: str, count: int = 30, cursor: int = 0
     ) -> dict[str, Any]:
-        api = await self.ensure_session()
-        vid, _ = await self._resolve_video_id_and_url(api, video_input)
-        video = api.video(id=vid)
+        vid, _ = await self._resolve_video_id_and_url(video_input)
         rows: list[dict[str, Any]] = []
         raw_items: list[dict[str, Any]] = []
-        async for comment in video.comments(count=count, cursor=cursor):
-            data = getattr(comment, "as_dict", {}) or {}
-            raw_items.append(data)
-            rows.append(normalize_comment_row(data, video_id=vid))
-            if len(rows) >= count:
+        cur = cursor
+
+        while len(rows) < count:
+            resp = await self._page_fetch_json(
+                "https://www.tiktok.com/api/comment/list/",
+                {"aweme_id": vid, "count": min(max(count - len(rows), 10), 50), "cursor": cur},
+            )
+            comments = resp.get("comments") or []
+            if not comments:
                 break
+            for item in comments:
+                raw_items.append(item)
+                rows.append(normalize_comment_row(item, video_id=vid))
+                if len(rows) >= count:
+                    break
+            if not resp.get("has_more", False):
+                break
+            next_cur = resp.get("cursor")
+            if next_cur is None or next_cur == cur:
+                break
+            cur = next_cur
+
         return self._store_result(
             "comment",
             "comments",
@@ -594,9 +1058,7 @@ class TikTokService:
     async def get_comment_replies(
         self, video_id: str, comment_id: str, count: int = 20, cursor: int = 0
     ) -> dict[str, Any]:
-        """直接调用 reply 接口并正确传入视频 ID (item_id)，绕过上游 Comment.replies() 误传 author.user_id 的 bug。"""
-        api = await self.ensure_session()
-        vid, _ = await self._resolve_video_id_and_url(api, video_id)
+        vid, _ = await self._resolve_video_id_and_url(video_id)
         cid = comment_id.strip()
         if not cid:
             raise ValueError("请输入评论 ID")
@@ -606,18 +1068,15 @@ class TikTokService:
         cur = cursor
 
         while len(rows) < count:
-            params = {
-                "count": min(max(count - len(rows), 10), 50),
-                "cursor": cur,
-                "item_id": vid,
-                "comment_id": cid,
-            }
-            resp = await api.make_request(
-                url="https://www.tiktok.com/api/comment/list/reply/",
-                params=params,
+            resp = await self._page_fetch_json(
+                "https://www.tiktok.com/api/comment/list/reply/",
+                {
+                    "count": min(max(count - len(rows), 10), 50),
+                    "cursor": cur,
+                    "item_id": vid,
+                    "comment_id": cid,
+                },
             )
-            if not resp:
-                raise InvalidResponseException(resp, "TikTok returned an invalid response.")
             comments = resp.get("comments") or []
             if not comments:
                 break
@@ -645,12 +1104,27 @@ class TikTokService:
     async def hashtag_action(
         self, raw_name: str, action: str, count: int = 20, cursor: int = 0
     ) -> dict[str, Any]:
-        api = await self.ensure_session()
         tag_name = normalize_hashtag(raw_name)
-        hashtag = api.hashtag(name=tag_name)
 
         if action == "info":
-            data = await hashtag.info()
+            data: dict[str, Any] = {}
+            last_err: Optional[Exception] = None
+            try:
+                data = await self._page_fetch_json(
+                    "https://www.tiktok.com/api/challenge/detail/",
+                    {"challengeName": tag_name},
+                )
+            except Exception as exc:
+                last_err = exc
+
+            if not data.get("challengeInfo"):
+                scope, _ = await self._goto_and_extract(f"https://www.tiktok.com/tag/{quote(tag_name)}")
+                ch_detail = scope.get("webapp.challenge-detail")
+                if isinstance(ch_detail, dict) and ch_detail.get("challengeInfo"):
+                    data = ch_detail
+                elif last_err is not None:
+                    raise last_err
+
             info = normalize_hashtag_info(data)
             return self._store_result(
                 "hashtag",
@@ -663,14 +1137,72 @@ class TikTokService:
                 meta={"action": "info", "name": tag_name},
             )
 
+        # videos：先通过话题页捕获自带请求 + challengeID
+        scope, captured = await self._goto_and_extract(
+            f"https://www.tiktok.com/tag/{quote(tag_name)}",
+            ["/api/challenge/item_list/"],
+        )
+        ch_info = (scope.get("webapp.challenge-detail") or {}).get("challengeInfo") or {}
+        cid = str((ch_info.get("challenge") or {}).get("id") or "")
+
+        if not cid:
+            try:
+                detail = await self._page_fetch_json(
+                    "https://www.tiktok.com/api/challenge/detail/",
+                    {"challengeName": tag_name},
+                )
+                cid = str(((detail.get("challengeInfo") or {}).get("challenge") or {}).get("id") or "")
+            except Exception:
+                pass
+
         rows: list[dict[str, Any]] = []
         raw_items: list[dict[str, Any]] = []
-        async for video in hashtag.videos(count=count, cursor=cursor):
-            data = getattr(video, "as_dict", {}) or {}
-            raw_items.append(data)
-            rows.append(normalize_video_row(data))
-            if len(rows) >= count:
+        seen_ids: set[str] = set()
+        next_cursor = cursor
+        has_more = True
+
+        def _add_videos(items: list[dict[str, Any]]) -> None:
+            for it in items:
+                vid = str(it.get("id") or "")
+                if vid and vid in seen_ids:
+                    continue
+                if vid:
+                    seen_ids.add(vid)
+                raw_items.append(it)
+                rows.append(normalize_video_row(it))
+                if len(rows) >= count:
+                    break
+
+        if cursor == 0:
+            for resp in captured.get("/api/challenge/item_list/", []):
+                _add_videos(resp.get("itemList") or [])
+                has_more = bool(resp.get("hasMore", False))
+                if resp.get("cursor") is not None:
+                    next_cursor = resp.get("cursor")
+                if len(rows) >= count:
+                    break
+
+        while len(rows) < count and has_more and cid:
+            try:
+                resp = await self._page_fetch_json(
+                    "https://www.tiktok.com/api/challenge/item_list/",
+                    {"challengeID": cid, "count": 30, "cursor": next_cursor},
+                )
+            except Exception:
+                if rows:
+                    break
+                raise
+            items = resp.get("itemList") or []
+            if not items:
                 break
+            before = len(rows)
+            _add_videos(items)
+            has_more = bool(resp.get("hasMore", False))
+            new_cur = resp.get("cursor")
+            if new_cur is None or new_cur == next_cursor or len(rows) == before:
+                break
+            next_cursor = new_cur
+
         return self._store_result(
             "hashtag",
             "videos",
@@ -683,12 +1215,27 @@ class TikTokService:
     async def sound_action(
         self, raw_sound: str, action: str, count: int = 20, cursor: int = 0
     ) -> dict[str, Any]:
-        api = await self.ensure_session()
         sound_id = normalize_sound_id(raw_sound)
-        sound = api.sound(id=sound_id)
 
         if action == "info":
-            data = await sound.info()
+            data: dict[str, Any] = {}
+            last_err: Optional[Exception] = None
+            try:
+                data = await self._page_fetch_json(
+                    "https://www.tiktok.com/api/music/detail/",
+                    {"musicId": sound_id},
+                )
+            except Exception as exc:
+                last_err = exc
+
+            if not data.get("musicInfo"):
+                scope, _ = await self._goto_and_extract(f"https://www.tiktok.com/music/sound-{sound_id}")
+                m_detail = scope.get("webapp.music-detail")
+                if isinstance(m_detail, dict) and m_detail.get("musicInfo"):
+                    data = m_detail
+                elif last_err is not None:
+                    raise last_err
+
             info = normalize_sound_info(data)
             return self._store_result(
                 "sound",
@@ -703,12 +1250,55 @@ class TikTokService:
 
         rows: list[dict[str, Any]] = []
         raw_items: list[dict[str, Any]] = []
-        async for video in sound.videos(count=count, cursor=cursor):
-            data = getattr(video, "as_dict", {}) or {}
-            raw_items.append(data)
-            rows.append(normalize_video_row(data))
-            if len(rows) >= count:
-                break
+        seen_ids: set[str] = set()
+        next_cursor = cursor
+        has_more = True
+        last_err = None
+
+        def _add_videos(items: list[dict[str, Any]]) -> None:
+            for it in items:
+                vid = str(it.get("id") or "")
+                if vid and vid in seen_ids:
+                    continue
+                if vid:
+                    seen_ids.add(vid)
+                raw_items.append(it)
+                rows.append(normalize_video_row(it))
+                if len(rows) >= count:
+                    break
+
+        try:
+            while len(rows) < count and has_more:
+                resp = await self._page_fetch_json(
+                    "https://www.tiktok.com/api/music/item_list/",
+                    {"musicID": sound_id, "count": min(max(count - len(rows), 10), 30), "cursor": next_cursor},
+                )
+                items = resp.get("itemList") or []
+                if not items:
+                    break
+                before = len(rows)
+                _add_videos(items)
+                has_more = bool(resp.get("hasMore", False))
+                new_cur = resp.get("cursor")
+                if new_cur is None or new_cur == next_cursor or len(rows) == before:
+                    break
+                next_cursor = new_cur
+        except Exception as exc:
+            last_err = exc
+
+        if not rows:
+            _, captured = await self._goto_and_extract(
+                f"https://www.tiktok.com/music/sound-{sound_id}",
+                ["/api/music/item_list/"],
+            )
+            for resp in captured.get("/api/music/item_list/", []):
+                _add_videos(resp.get("itemList") or [])
+                if len(rows) >= count:
+                    break
+
+        if not rows and last_err is not None:
+            raise last_err
+
         return self._store_result(
             "sound",
             "videos",
@@ -721,12 +1311,13 @@ class TikTokService:
     async def playlist_action(
         self, raw_playlist: str, action: str, count: int = 20, cursor: int = 0
     ) -> dict[str, Any]:
-        api = await self.ensure_session()
         playlist_id = normalize_playlist_id(raw_playlist)
-        playlist = api.playlist(id=playlist_id)
 
         if action == "info":
-            data = await playlist.info()
+            data = await self._page_fetch_json(
+                "https://www.tiktok.com/api/mix/detail/",
+                {"mixId": playlist_id},
+            )
             info = normalize_playlist_row(data)
             return self._store_result(
                 "playlist",
@@ -748,12 +1339,28 @@ class TikTokService:
 
         rows: list[dict[str, Any]] = []
         raw_items: list[dict[str, Any]] = []
-        async for video in playlist.videos(count=count, cursor=cursor):
-            data = getattr(video, "as_dict", {}) or {}
-            raw_items.append(data)
-            rows.append(normalize_video_row(data))
-            if len(rows) >= count:
+        next_cursor = cursor
+
+        while len(rows) < count:
+            resp = await self._page_fetch_json(
+                "https://www.tiktok.com/api/mix/item_list/",
+                {"mixId": playlist_id, "count": min(max(count - len(rows), 10), 30), "cursor": next_cursor},
+            )
+            items = resp.get("itemList") or []
+            if not items:
                 break
+            for it in items:
+                raw_items.append(it)
+                rows.append(normalize_video_row(it))
+                if len(rows) >= count:
+                    break
+            if not resp.get("hasMore", False):
+                break
+            new_cur = resp.get("cursor")
+            if new_cur is None or new_cur == next_cursor:
+                break
+            next_cursor = new_cur
+
         return self._store_result(
             "playlist",
             "videos",
@@ -766,36 +1373,63 @@ class TikTokService:
     async def search(
         self, keyword: str, target: str = "users", count: int = 20, cursor: int = 0
     ) -> dict[str, Any]:
-        api = await self.ensure_session()
         kw = keyword.strip()
         if not kw:
             raise ValueError("请输入搜索关键词")
 
         if target == "users":
             rows: list[dict[str, Any]] = []
-            async for user in api.search.users(kw, count=count, cursor=cursor):
-                rows.append(
-                    {
-                        "user_id": str(getattr(user, "user_id", "") or ""),
-                        "username": str(getattr(user, "username", "") or ""),
-                        "nickname": str(getattr(user, "username", "") or ""),
-                        "sec_uid": str(getattr(user, "sec_uid", "") or ""),
-                        "signature": "",
-                        "verified": False,
-                        "follower_count": 0,
-                        "following_count": 0,
-                        "heart_count": 0,
-                        "video_count": 0,
-                        "avatar_url": "",
-                        "profile_url": (
-                            f"https://www.tiktok.com/@{user.username}"
-                            if getattr(user, "username", None)
-                            else ""
-                        ),
-                    }
+            seen_ids: set[str] = set()
+            next_cursor = cursor
+            has_more = True
+            last_err: Optional[Exception] = None
+
+            def _add_users(user_list: list[dict[str, Any]]) -> None:
+                for u in user_list:
+                    info = u.get("user_info") if isinstance(u, dict) and isinstance(u.get("user_info"), dict) else u
+                    if not isinstance(info, dict):
+                        continue
+                    uid = str(info.get("uid") or info.get("user_id") or info.get("id") or "")
+                    if uid and uid in seen_ids:
+                        continue
+                    if uid:
+                        seen_ids.add(uid)
+                    rows.append(normalize_user_row(info))
+                    if len(rows) >= count:
+                        break
+
+            try:
+                while len(rows) < count and has_more:
+                    resp = await self._page_fetch_json(
+                        "https://www.tiktok.com/api/search/user/full/",
+                        {"keyword": kw, "cursor": next_cursor, "from_page": "search"},
+                    )
+                    ulist = resp.get("user_list") or []
+                    if not ulist:
+                        break
+                    before = len(rows)
+                    _add_users(ulist)
+                    has_more = bool(resp.get("has_more", False))
+                    new_cur = resp.get("cursor")
+                    if new_cur is None or new_cur == next_cursor or len(rows) == before:
+                        break
+                    next_cursor = new_cur
+            except Exception as exc:
+                last_err = exc
+
+            if not rows:
+                _, captured = await self._goto_and_extract(
+                    f"https://www.tiktok.com/search/user?q={quote(kw)}",
+                    ["/api/search/user/full/"],
                 )
-                if len(rows) >= count:
-                    break
+                for resp in captured.get("/api/search/user/full/", []):
+                    _add_users(resp.get("user_list") or [])
+                    if len(rows) >= count:
+                        break
+
+            if not rows and last_err is not None:
+                raise last_err
+
             return self._store_result(
                 "search",
                 "users",
@@ -807,37 +1441,68 @@ class TikTokService:
         if target == "videos":
             rows = []
             raw_items: list[dict[str, Any]] = []
-            cur = cursor
-            max_rounds = 10
-            for _ in range(max_rounds):
-                if len(rows) >= count:
-                    break
-                params = {
-                    "keyword": kw,
-                    "count": min(max(count - len(rows), 10), 20),
-                    "cursor": cur,
-                    "source": "search_video",
-                }
-                resp = await api.make_request(
-                    url="https://www.tiktok.com/api/search/item/full/",
-                    params=params,
-                )
-                if not resp:
-                    raise InvalidResponseException(resp, "TikTok returned an invalid response.")
-                items = resp.get("item_list") or []
-                if not items:
-                    break
-                for item in items:
-                    raw_items.append(item)
-                    rows.append(normalize_video_row(item))
+            seen_ids = set()
+            next_cursor = cursor
+            has_more = True
+            last_err = None
+
+            def _add_search_videos(items: list[dict[str, Any]]) -> None:
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    vid = str(it.get("id") or "")
+                    if vid and vid in seen_ids:
+                        continue
+                    if vid:
+                        seen_ids.add(vid)
+                    raw_items.append(it)
+                    rows.append(normalize_video_row(it))
                     if len(rows) >= count:
                         break
-                if not resp.get("has_more", False):
-                    break
-                next_cur = resp.get("cursor")
-                if next_cur is None or next_cur == cur:
-                    break
-                cur = next_cur
+
+            try:
+                while len(rows) < count and has_more:
+                    resp = await self._page_fetch_json(
+                        "https://www.tiktok.com/api/search/item/full/",
+                        {
+                            "keyword": kw,
+                            "count": min(max(count - len(rows), 10), 20),
+                            "cursor": next_cursor,
+                            "source": "search_video",
+                        },
+                    )
+                    items = resp.get("item_list") or []
+                    if not items:
+                        break
+                    before = len(rows)
+                    _add_search_videos(items)
+                    has_more = bool(resp.get("has_more", False))
+                    new_cur = resp.get("cursor")
+                    if new_cur is None or new_cur == next_cursor or len(rows) == before:
+                        break
+                    next_cursor = new_cur
+            except Exception as exc:
+                last_err = exc
+
+            if not rows:
+                _, captured = await self._goto_and_extract(
+                    f"https://www.tiktok.com/search/video?q={quote(kw)}",
+                    ["/api/search/item/full/", "/api/search/general/full/"],
+                )
+                for resp in captured.get("/api/search/item/full/", []):
+                    _add_search_videos(resp.get("item_list") or [])
+                if not rows:
+                    for resp in captured.get("/api/search/general/full/", []):
+                        gen_items = [
+                            entry.get("item")
+                            for entry in (resp.get("data") or [])
+                            if isinstance(entry, dict) and isinstance(entry.get("item"), dict)
+                        ]
+                        _add_search_videos(gen_items)
+
+            if not rows and last_err is not None:
+                raise last_err
+
             return self._store_result(
                 "search",
                 "videos",
@@ -850,6 +1515,20 @@ class TikTokService:
         raise ValueError(f"不支持的搜索类型：{target}")
 
     # -------------------- 批量视频 MP4 下载任务 --------------------
+
+    async def _get_download_auth(self) -> tuple[dict[str, str], dict[str, str]]:
+        """获取下载视频所需的 Cookie 和请求头（直接来自当前 Playwright 会话）。"""
+        page = await self.ensure_browser_session()
+        assert self._context is not None
+        raw_cookies = await self._context.cookies()
+        cookies = {str(c["name"]): str(c["value"]) for c in raw_cookies if c.get("name")}
+        ua = await page.evaluate("() => navigator.userAgent")
+        headers = {
+            "user-agent": str(ua),
+            "referer": "https://www.tiktok.com/",
+            "accept-encoding": "identity;q=1, *;q=0",
+        }
+        return cookies, headers
 
     def start_video_download_task(
         self, result_id: str, selected_indices: Optional[list[int]] = None
@@ -902,14 +1581,8 @@ class TikTokService:
         output_dir: Path,
     ) -> None:
         try:
-            api = await self.ensure_session()
-            _, session = await api._get_valid_session_index()
-            cookies = await api.get_session_cookies(session)
-            base_headers = dict(session.headers or {})
-            base_headers["referer"] = "https://www.tiktok.com/"
-            base_headers["accept-encoding"] = "identity;q=1, *;q=0"
+            cookies, base_headers = await self._get_download_auth()
             httpx_proxy = self.config_store.to_httpx_proxy()
-            req_proxy = self.config_store.to_requests_proxy()
         except Exception as exc:
             task_state["status"] = "failed"
             task_state["current_item"] = "初始化会话失败"
@@ -932,11 +1605,12 @@ class TikTokService:
                 download_url = row.get("download_addr") or row.get("play_addr") or ""
                 if not download_url and row.get("url"):
                     try:
-                        v = api.video(id=vid)
-                        v.url = row["url"]
-                        refreshed = await v.info(proxy=req_proxy)
-                        refreshed_row = normalize_video_row(refreshed)
-                        download_url = refreshed_row.get("download_addr") or refreshed_row.get("play_addr") or ""
+                        scope, _ = await self._goto_and_extract(row["url"])
+                        vd = scope.get("webapp.video-detail") or {}
+                        item_struct = (vd.get("itemInfo") or {}).get("itemStruct") or {}
+                        if item_struct:
+                            refreshed_row = normalize_video_row(item_struct)
+                            download_url = refreshed_row.get("download_addr") or refreshed_row.get("play_addr") or ""
                     except Exception as exc:
                         logger.warning("刷新视频 %s 下载地址失败: %s", vid, exc)
 
@@ -1018,7 +1692,7 @@ class TikTokService:
         if not ok:
             task_state["errors"].append(msg)
 
-    # -------------------- 一键获取 ms_token 向导 --------------------
+    # -------------------- 一键获取完整凭证向导（msToken + Cookie + 可选登录态） --------------------
 
     def get_token_capture_status(self) -> dict[str, Any]:
         return dict(self._capture_state)
@@ -1029,33 +1703,35 @@ class TikTokService:
             self._capture_state = {
                 "active": True,
                 "status": "waiting",
-                "message": "正在打开浏览器，请在弹出的 TikTok 窗口中等待加载（如有验证码请手动完成）...",
+                "message": "正在打开浏览器，请在弹出的 TikTok 窗口中等待加载（如有验证码请手动完成，也可在此登录账号）...",
                 "token_preview": "",
             }
 
-            settings = self.config_store.settings
-            executable_path = settings.browser_executable_path.strip() or None
-            if not executable_path:
-                browser_info = detect_available_browsers("")
-                if browser_info["ready"]:
-                    executable_path = browser_info["recommended_path"]
+            _, executable_path = self._resolve_browser_launch()
             proxy = self.config_store.to_playwright_proxy()
 
             try:
                 pw = await async_playwright().start()
-                browser = await pw.chromium.launch(
-                    headless=False,
-                    executable_path=executable_path,
-                    proxy=proxy,
-                )
-                context = await browser.new_context()
+                launch_kwargs: dict[str, Any] = {"headless": False}
+                if executable_path:
+                    launch_kwargs["executable_path"] = executable_path
+                if proxy:
+                    launch_kwargs["proxy"] = proxy
+                browser = await pw.chromium.launch(**launch_kwargs)
+
+                context_kwargs: dict[str, Any] = {}
+                if self._storage_state_path.exists():
+                    context_kwargs["storage_state"] = str(self._storage_state_path)
+                context = await browser.new_context(**context_kwargs)
                 page = await context.new_page()
+                await stealth_async(page)
+
                 self._capture_pw = pw
                 self._capture_browser = browser
                 self._capture_context = context
 
-                await page.goto("https://www.tiktok.com", wait_until="domcontentloaded", timeout=45000)
-                self._capture_state["message"] = "浏览器已打开，正在自动监听 msToken..."
+                await page.goto("https://www.tiktok.com/explore", wait_until="domcontentloaded", timeout=45000)
+                self._capture_state["message"] = "浏览器已打开，正在监听 Cookie 与登录态..."
                 self._capture_task = asyncio.create_task(self._poll_ms_token())
                 return dict(self._capture_state)
             except Exception as exc:
@@ -1071,25 +1747,31 @@ class TikTokService:
 
     async def _poll_ms_token(self) -> None:
         try:
-            for _ in range(120):  # 最多监听 3 分钟
+            saved_once = False
+            for _ in range(180):  # 最多保持 4.5 分钟供用户过验证或登录
                 if not self._capture_context:
                     return
-                cookies = await self._capture_context.cookies()
+                cookies = await self._capture_context.cookies("https://www.tiktok.com")
+                token = ""
                 for c in cookies:
                     if c.get("name") == "msToken" and c.get("value"):
                         token = str(c["value"])
-                        self.config_store.update(ms_token=token)
-                        preview = f"{token[:10]}...{token[-6:]}" if len(token) > 20 else token
+                        break
+                if token:
+                    # 后台先保存一次，防止用户直接关闭浏览器窗口
+                    self.config_store.update(ms_token=token)
+                    await self._save_storage_state(self._capture_context)
+                    preview = f"{token[:10]}...{token[-6:]}" if len(token) > 20 else token
+                    if not saved_once:
+                        saved_once = True
                         self._capture_state = {
-                            "active": False,
-                            "status": "captured",
-                            "message": "已自动提取并保存 msToken！下次查询将自动使用该凭证。",
+                            "active": True,
+                            "status": "ready",
+                            "message": "已检测到并自动保存 msToken 与完整 Cookie！如需完成验证码、搜一次关键词或登录账号，操作完后点击「保存凭证并关闭」。",
                             "token_preview": preview,
                         }
-                        # 关闭并重建会话以便新 token 生效
-                        await self.disconnect()
-                        await self._cleanup_capture_unlocked(skip_task_cancel=True)
-                        return
+                    else:
+                        self._capture_state["token_preview"] = preview
                 await asyncio.sleep(1.5)
         except asyncio.CancelledError:
             return
@@ -1106,38 +1788,42 @@ class TikTokService:
         async with self._capture_lock:
             if self._capture_context is not None:
                 try:
-                    cookies = await self._capture_context.cookies()
+                    await self._save_storage_state(self._capture_context)
+                    cookies = await self._capture_context.cookies("https://www.tiktok.com")
+                    token = ""
                     for c in cookies:
                         if c.get("name") == "msToken" and c.get("value"):
                             token = str(c["value"])
-                            self.config_store.update(ms_token=token)
-                            preview = f"{token[:10]}...{token[-6:]}" if len(token) > 20 else token
-                            self._capture_state = {
-                                "active": False,
-                                "status": "captured",
-                                "message": "已成功提取并保存 msToken！",
-                                "token_preview": preview,
-                            }
-                            await self._cleanup_capture_unlocked()
-                            await self.disconnect()
-                            return dict(self._capture_state)
+                            break
+                    if token:
+                        self.config_store.update(ms_token=token)
+                        preview = f"{token[:10]}...{token[-6:]}" if len(token) > 20 else token
+                        self._capture_state = {
+                            "active": False,
+                            "status": "captured",
+                            "message": "已保存 msToken 与完整浏览器凭证（Cookie + 登录态）！",
+                            "token_preview": preview,
+                        }
+                    else:
+                        self._capture_state = {
+                            "active": False,
+                            "status": "captured",
+                            "message": "已保存当前浏览器 Cookie 与状态（未检测到 msToken，若后续被拦截可重试）。",
+                            "token_preview": "",
+                        }
+                    await self._cleanup_capture_unlocked()
+                    await self.disconnect()
+                    return dict(self._capture_state)
                 except Exception as exc:
                     self._capture_state = {
                         "active": False,
                         "status": "error",
-                        "message": f"提取凭证失败：{exc}",
+                        "message": f"保存凭证失败：{exc}",
                         "token_preview": "",
                     }
                     await self._cleanup_capture_unlocked()
                     return dict(self._capture_state)
 
-            if self._capture_state.get("status") != "captured":
-                self._capture_state = {
-                    "active": False,
-                    "status": "error",
-                    "message": "暂未在浏览器中找到 msToken，请先等待页面加载完毕或滑动几下视频后重试。",
-                    "token_preview": "",
-                }
             await self._cleanup_capture_unlocked()
             return dict(self._capture_state)
 

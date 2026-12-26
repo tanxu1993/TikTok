@@ -15,6 +15,7 @@ from desktop_app.exporter import export_result_to_excel
 from desktop_app.server import create_app
 from desktop_app.service import (
     TikTokService,
+    format_tiktok_error,
     normalize_hashtag,
     normalize_playlist_id,
     normalize_sound_id,
@@ -141,6 +142,14 @@ def test_detect_available_browsers_priority(tmp_path: Path):
         assert info2["ready"] is True
         assert info2["recommended_source"] == "playwright"
         assert info2["recommended_path"] == str(fake_pw)
+
+        store = ConfigStore(settings_path=tmp_path / "settings.json")
+        svc = TikTokService(store, storage_state_path=tmp_path / "storage_state.json")
+        btype, exec_path = svc._resolve_browser_launch()
+        assert btype == "chromium"
+        assert exec_path == str(fake_pw)
+
+    assert format_tiktok_error(RuntimeError("操作失败：xxx")) == "操作失败：xxx"
 
 
 # -------------------- 3. Excel 导出验证 --------------------

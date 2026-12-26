@@ -25,7 +25,11 @@ from TikTokApi.exceptions import (
 )
 from TikTokApi.stealth import stealth_async
 
-from .browser_utils import detect_available_browsers, install_playwright_chromium
+from .browser_utils import (
+    detect_available_browsers,
+    ensure_playwright_browsers_env,
+    install_playwright_chromium,
+)
 from .config import ConfigStore, get_storage_state_path
 from .models import (
     normalize_comment_row,
@@ -195,7 +199,10 @@ def format_tiktok_error(exc: Exception) -> str:
         return "请求超时，请检查网络连接或代理配置后重试。"
     if isinstance(exc, TikTokException):
         return f"TikTok 请求失败：{exc.message}"
-    return f"操作失败：{exc}"
+    msg = str(exc)
+    if msg.startswith(("操作失败：", "TikTok ", "请求超时", "未找到", "该音频")):
+        return msg
+    return f"操作失败：{msg}"
 
 
 # -------------------- 字段中文标签 --------------------
@@ -299,7 +306,7 @@ class TikTokService:
     # -------------------- 浏览器启动参数辅助 --------------------
 
     def _resolve_browser_launch(self) -> tuple[str, Optional[str]]:
-        """返回 (browser_type, executable_path)。使用 Playwright 内置内核时 executable_path 为 None。"""
+        """返回 (browser_type, executable_path)。始终显式传入已检测到的可执行路径，兼容 PyInstaller 打包环境。"""
         settings = self.config_store.settings
         browser_type = settings.browser if settings.browser in ("chromium", "firefox", "webkit") else "chromium"
         custom = settings.browser_executable_path.strip()
@@ -307,7 +314,7 @@ class TikTokService:
             return browser_type, custom
         if browser_type == "chromium":
             info = detect_available_browsers("")
-            if info["ready"] and info["recommended_source"] == "system":
+            if info["ready"] and info.get("recommended_path"):
                 return browser_type, info["recommended_path"]
         return browser_type, None
 
@@ -343,6 +350,7 @@ class TikTokService:
             proxy = self.config_store.to_playwright_proxy()
 
             try:
+                ensure_playwright_browsers_env()
                 pw = await async_playwright().start()
                 launcher = getattr(pw, browser_type)
                 launch_kwargs: dict[str, Any] = {}
@@ -1711,6 +1719,7 @@ class TikTokService:
             proxy = self.config_store.to_playwright_proxy()
 
             try:
+                ensure_playwright_browsers_env()
                 pw = await async_playwright().start()
                 launch_kwargs: dict[str, Any] = {"headless": False}
                 if executable_path:

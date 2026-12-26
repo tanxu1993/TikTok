@@ -52,6 +52,26 @@ def _candidate_system_browsers() -> list[tuple[str, str]]:
     return candidates
 
 
+def get_playwright_browsers_dir() -> Path:
+    """返回当前系统 Playwright 浏览器默认缓存目录（可写，兼容打包环境）。"""
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "ms-playwright"
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(local_app) / "ms-playwright"
+    return Path.home() / ".cache" / "ms-playwright"
+
+
+def ensure_playwright_browsers_env() -> str:
+    """确保 PLAYWRIGHT_BROWSERS_PATH 指向系统可写缓存目录，避免打包后误寻 .app 内部路径。"""
+    current = (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+    if not current or current == "0":
+        target = str(get_playwright_browsers_dir())
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = target
+        return target
+    return current
+
+
 def _find_playwright_chromium_paths() -> list[tuple[str, str]]:
     """查找本地缓存中的 Playwright Chromium 可执行文件。"""
     roots: list[Path] = []
@@ -59,14 +79,7 @@ def _find_playwright_chromium_paths() -> list[tuple[str, str]]:
     if env_path and env_path != "0":
         roots.append(Path(env_path))
 
-    if sys.platform == "darwin":
-        roots.append(Path.home() / "Library" / "Caches" / "ms-playwright")
-    elif sys.platform == "win32":
-        local_app = os.environ.get("LOCALAPPDATA")
-        if local_app:
-            roots.append(Path(local_app) / "ms-playwright")
-    else:
-        roots.append(Path.home() / ".cache" / "ms-playwright")
+    roots.append(get_playwright_browsers_dir())
 
     found: list[tuple[str, str]] = []
     seen: set[str] = set()
@@ -168,11 +181,13 @@ async def install_playwright_chromium(progress_cb: Optional[Callable[[str], None
 
     cmd = [driver_exec, driver_cli, "install", "chromium"] if driver_cli else [driver_exec, "install", "chromium"]
     _emit("正在启动 Playwright Chromium 安装器...")
+    browsers_dir = ensure_playwright_browsers_env()
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            env={**os.environ, "PLAYWRIGHT_BROWSERS_PATH": browsers_dir},
         )
         assert proc.stdout is not None
         last_line = ""
